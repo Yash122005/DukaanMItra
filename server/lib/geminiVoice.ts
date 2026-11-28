@@ -28,9 +28,186 @@ function createGeminiClient(): GoogleGenAI {
   });
 }
 
+export const DEFAULT_VOICE_MODELS = [
+  'gemini-3.6-flash',
+  'gemini-3.8-flash',
+  'gemini-3.5-flash',
+  'gemini-3.7-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-4-hydrogen',
+] as const;
+
+const GEMINI_TIMEOUT_MS = 10_000;
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const MAX_LOCAL_RPM_PER_MODEL = 4; // Keep 1 RPM buffer under 5 RPM free-tier limit
+const COOLDOWN_429_MS = 65_000;
+const COOLDOWN_503_MS = 30_000;
+const COOLDOWN_UNAVAILABLE_MS = 15 * 60_000;
+
+export function parseVoiceModelPool(envValue?: string, singleOverride?: string): string[] {
+  const fromList = (envValue || '')
+    .split(',')
+    .map((m) => m.trim())
+    .filter(Boolean);
+  const fromSingle = (singleOverride || '').trim();
+
+  const raw =
+    fromList.length > 0
+      ? fromList
+      : fromSingle
+        ? [fromSingle, ...DEFAULT_VOICE_MODELS]
+        : [...DEFAULT_VOICE_MODELS];
+
+  return Array.from(new Set(raw));
+}
+
+export type GeminiFailureKind = 'invalid_key' | 'rate_limit' | 'transient' | 'model_unavailable' | 'other';
+
+export function classifyGeminiError(err: unknown): { kind: GeminiFailureKind; status?: number; message: string } {
+  const anyErr = err as { status?: number; code?: number | string; message?: string; name?: string };
+  const status = typeof anyErr?.status === 'number' ? anyErr.status : undefined;
+  const message = anyErr?.message || (err instanceof Error ? err.message : 'Gemini request failed.');
+  const lower = message.toLowerCase();
+
+  if (
+    status === 401 ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('api key not valid') ||
+    lower.includes('invalid api key')
+  ) {
+    return { kind: 'invalid_key', status, message };
+  }
+
+  if (
+    status === 429 ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('rate limit') ||
+    lower.includes('quota')
+  ) {
+    return { kind: 'rate_limit', status: status ?? 429, message };
+  }
+
+  if (
+    status === 404 ||
+    lower.includes('not_found') ||
+    lower.includes('is not found') ||
+    lower.includes('no longer available') ||
+    lower.includes('not supported for generatecontent')
+  ) {
+    return { kind: 'model_unavailable', status: status ?? 404, message };
+  }
+
+  if (
+    status === 503 ||
+    status === 500 ||
+    status === 502 ||
+    status === 504 ||
+    anyErr?.name === 'AbortError' ||
+    lower.includes('unavailable') ||
+    lower.includes('high demand') ||
+    lower.includes('overloaded') ||
+    lower.includes('timeout') ||
+    lower.includes('aborted')
+  ) {
+    return { kind: 'transient', status: status ?? 503, message };
+  }
+
+  return { kind: 'other', status, message };
+}
+
 /**
- * Calls Gemini 4 Hydrogen on the server to extract a strictly typed JSON intent
- * and entities from Hindi, Hinglish, or English voice transcriptions.
+ * Multi-model router that distributes voice parsing requests across multiple Gemini
+ * models with sliding-window RPM budgeting, round-robin rotation, and automatic
+ * cooldown failover on 429/503/404 responses.
+ */
+export class GeminiModelRouter {
+  private models: string[];
+  private maxLocalRpm: number;
+  private windowMs: number;
+  private cursor = 0;
+  private recentCalls = new Map<string, number[]>();
+  private cooldownUntil = new Map<string, number>();
+
+  constructor(
+    models: string[],
+    options: { maxLocalRpm?: number; windowMs?: number } = {},
+  ) {
+    this.models = models.length > 0 ? [...models] : [...DEFAULT_VOICE_MODELS];
+    this.maxLocalRpm = options.maxLocalRpm ?? MAX_LOCAL_RPM_PER_MODEL;
+    this.windowMs = options.windowMs ?? RATE_LIMIT_WINDOW_MS;
+  }
+
+  private pruneCalls(model: string, now: number): number[] {
+    const cutoff = now - this.windowMs;
+    const active = (this.recentCalls.get(model) || []).filter((ts) => ts > cutoff);
+    this.recentCalls.set(model, active);
+    return active;
+  }
+
+  getOrderedCandidates(now = Date.now()): string[] {
+    const n = this.models.length;
+    const start = this.cursor % n;
+    this.cursor = (this.cursor + 1) % n;
+
+    const rotated = Array.from({ length: n }, (_, i) => this.models[(start + i) % n]);
+
+    const healthyUnderCap: Array<{ model: string; count: number; order: number }> = [];
+    const healthyOverCap: Array<{ model: string; count: number; order: number }> = [];
+    const coolingDown: Array<{ model: string; until: number; order: number }> = [];
+
+    rotated.forEach((model, order) => {
+      const until = this.cooldownUntil.get(model) ?? 0;
+      if (until > now) {
+        coolingDown.push({ model, until, order });
+        return;
+      }
+      const calls = this.pruneCalls(model, now).length;
+      if (calls < this.maxLocalRpm) {
+        healthyUnderCap.push({ model, count: calls, order });
+      } else {
+        healthyOverCap.push({ model, count: calls, order });
+      }
+    });
+
+    healthyUnderCap.sort((a, b) => a.count - b.count || a.order - b.order);
+    healthyOverCap.sort((a, b) => a.count - b.count || a.order - b.order);
+    coolingDown.sort((a, b) => a.until - b.until || a.order - b.order);
+
+    const primary = [
+      ...healthyUnderCap.map((x) => x.model),
+      ...healthyOverCap.map((x) => x.model),
+    ];
+
+    // If every model is currently in cooldown, fall back to the one closest to expiry
+    return primary.length > 0 ? primary : coolingDown.slice(0, 2).map((x) => x.model);
+  }
+
+  recordAttempt(model: string, now = Date.now()): void {
+    const active = this.pruneCalls(model, now);
+    active.push(now);
+    this.recentCalls.set(model, active);
+  }
+
+  recordFailure(model: string, kind: GeminiFailureKind, now = Date.now()): void {
+    if (kind === 'rate_limit') {
+      this.cooldownUntil.set(model, now + COOLDOWN_429_MS);
+    } else if (kind === 'transient') {
+      this.cooldownUntil.set(model, now + COOLDOWN_503_MS);
+    } else if (kind === 'model_unavailable') {
+      this.cooldownUntil.set(model, now + COOLDOWN_UNAVAILABLE_MS);
+    }
+  }
+}
+
+const defaultRouter = new GeminiModelRouter(
+  parseVoiceModelPool(process.env.GEMINI_VOICE_MODELS, process.env.GEMINI_VOICE_MODEL),
+);
+
+/**
+ * Calls Gemini across a multi-model pool on the server to extract a strictly typed
+ * JSON intent and entities from Hindi, Hinglish, or English voice transcriptions,
+ * spreading RPM across models and failing over automatically on 429/503/404.
  * Gemini NEVER executes SQL, NEVER writes to DB, and NEVER computes final totals.
  */
 async function extractVoiceIntentWithGemini(
@@ -60,48 +237,84 @@ Known products in this shop: ${productNames.slice(0, 60).join(', ') || 'None'}
 Known customers in this shop: ${customerNames.slice(0, 60).join(', ') || 'None'}
 Preferred language: ${preferredLanguage}`;
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: text,
-    config: {
-      systemInstruction,
-      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          intent: {
-            type: Type.STRING,
-            enum: [...ALLOWLISTED_VOICE_INTENTS],
-          },
-          detected_language: {
-            type: Type.STRING,
-            enum: ['Hindi', 'Hinglish', 'English'],
-          },
-          product_query: { type: Type.STRING, nullable: true },
-          customer_query: { type: Type.STRING, nullable: true },
-          quantity: { type: Type.NUMBER, nullable: true },
-          amount: { type: Type.NUMBER, nullable: true },
-          payment_method: {
-            type: Type.STRING,
-            enum: ['cash', 'UPI', 'card', 'credit', 'other'],
-            nullable: true,
-          },
-          notes: { type: Type.STRING, nullable: true },
-          confidence: { type: Type.NUMBER },
-        },
-        required: ['intent', 'detected_language', 'confidence'],
-      },
-    },
-  });
+  const candidates = defaultRouter.getOrderedCandidates();
+  let lastFailure: { kind: GeminiFailureKind; status?: number; message: string } | null = null;
 
-  const rawText = (response.text || '').trim();
-  if (!rawText) {
-    throw new AppError(502, 'GEMINI_EMPTY_RESPONSE', 'Gemini returned an empty intent response.');
+  for (const model of candidates) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
+    defaultRouter.recordAttempt(model);
+
+    try {
+      const response = await ai.models.generateContent({
+        model,
+        contents: text,
+        config: {
+          abortSignal: controller.signal,
+          httpOptions: { timeout: GEMINI_TIMEOUT_MS },
+          systemInstruction,
+          ...(model.startsWith('gemini-4') ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              intent: {
+                type: Type.STRING,
+                enum: [...ALLOWLISTED_VOICE_INTENTS],
+              },
+              detected_language: {
+                type: Type.STRING,
+                enum: ['Hindi', 'Hinglish', 'English'],
+              },
+              product_query: { type: Type.STRING, nullable: true },
+              customer_query: { type: Type.STRING, nullable: true },
+              quantity: { type: Type.NUMBER, nullable: true },
+              amount: { type: Type.NUMBER, nullable: true },
+              payment_method: {
+                type: Type.STRING,
+                enum: ['cash', 'UPI', 'card', 'credit', 'other'],
+                nullable: true,
+              },
+              notes: { type: Type.STRING, nullable: true },
+              confidence: { type: Type.NUMBER },
+            },
+            required: ['intent', 'detected_language', 'confidence'],
+          },
+        },
+      });
+
+      const rawText = (response.text || '').trim();
+      if (!rawText) {
+        throw new AppError(502, 'GEMINI_EMPTY_RESPONSE', 'Gemini returned an empty intent response.');
+      }
+
+      return JSON.parse(rawText) as ParsedVoiceIntent;
+    } catch (err) {
+      const classified = classifyGeminiError(err);
+      lastFailure = classified;
+      if (classified.kind === 'invalid_key') {
+        throw new AppError(502, 'GEMINI_INVALID_KEY', 'GEMINI_API_KEY is invalid or unauthorized.');
+      }
+      defaultRouter.recordFailure(model, classified.kind);
+      console.warn(`[geminiVoice] Model ${model} failed (${classified.kind}); trying next candidate.`);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
-  const parsed = JSON.parse(rawText) as ParsedVoiceIntent;
-  return parsed;
+  if (lastFailure?.kind === 'rate_limit' || lastFailure?.kind === 'transient') {
+    throw new AppError(
+      429,
+      'GEMINI_RATE_LIMITED',
+      'AI voice models are temporarily busy or rate-limited. Please wait a few seconds and try again.',
+    );
+  }
+
+  throw new AppError(
+    502,
+    'AI_PARSE_ERROR',
+    lastFailure?.message || 'Unable to parse voice command across available Gemini models.',
+  );
 }
 
 function formatInr(amount: number): string {
